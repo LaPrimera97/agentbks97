@@ -63,6 +63,10 @@ async function overLimit(ip) {
 }
 
 export default async (req, context) => {
+  if (req.method !== "POST") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+  }
+
   let body;
   try {
     body = await req.json();
@@ -78,69 +82,97 @@ export default async (req, context) => {
   const jobs = getStore("jobs");
   const fail = (message) => jobs.setJSON(id, { status: "error", message, t: Date.now() });
 
-  try {
-    await jobs.setJSON(id, { status: "pending", t: Date.now() });
+  await jobs.setJSON(id, { status: "pending", t: Date.now() });
 
-    const apiKey = env("OPENROUTER_API_KEY");
-    const model = env("OPENROUTER_MODEL");
-    if (!apiKey || !model) {
-      console.error("OPENROUTER_API_KEY or OPENROUTER_MODEL is not set");
-      return await fail("The service is not configured yet. Please try again later.");
-    }
-
-    if (!validOptions(body.options) || !validMessages(body.messages)) {
-      return await fail("That request could not be processed. Shorten your description or start a new page.");
-    }
-
-    const ip = context?.ip || req.headers.get("x-nf-client-connection-ip") || "unknown";
-    const limited = await overLimit(ip);
-    if (limited) return await fail(limited);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS);
-    let res;
+  const generate = async () => {
     try {
-      res = await fetch(env("OPENROUTER_URL") || "https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer " + apiKey,
-          "X-OpenRouter-Title": "Agent BKS97",
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: Number(env("MAX_TOKENS") || 8000),
-          messages: [{ role: "system", content: buildSystemPrompt(body.options) }, ...body.messages],
-        }),
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+      const apiKey = env("OPENROUTER_API_KEY");
+      const model = env("OPENROUTER_MODEL");
+      if (!apiKey || !model) {
+        console.error("OPENROUTER_API_KEY or OPENROUTER_MODEL is not set");
+        await fail("The service is not configured yet. Please try again later.");
+        return;
+      }
 
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      console.error("OpenRouter error", res.status, detail.slice(0, 500));
-      if (res.status === 429) return await fail("The service is busy right now. Please try again in a minute.");
-      return await fail("The page could not be generated. Please try again.");
-    }
+      if (!validOptions(body.options) || !validMessages(body.messages)) {
+        await fail("That request could not be processed. Shorten your description or start a new page.");
+        return;
+      }
 
-    const data = await res.json();
-    const choice = data?.choices?.[0];
-    const text = choice?.message?.content;
-    if (!text) {
-      console.error("Empty model response", JSON.stringify(data).slice(0, 500));
-      return await fail("The page could not be generated. Please try again.");
-    }
-    if (choice.finish_reason === "length") {
-      return await fail("The page was too long to finish. Try a shorter description or fewer sections.");
-    }
+      const ip = context?.ip || req.headers.get("x-nf-client-connection-ip") || "unknown";
+      const limited = await overLimit(ip);
+      if (limited) {
+        await fail(limited);
+        return;
+      }
 
-    await jobs.setJSON(id, { status: "done", content: text, t: Date.now() });
-  } catch (e) {
-    console.error("generate-background failed", e);
-    try {
-      await fail("The page could not be generated. Please try again.");
-    } catch {}
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS);
+      let res;
+      try {
+        const configuredTokens = Number(env("MAX_TOKENS") || 8000);
+        const maxTokens = Number.isFinite(configuredTokens)
+          ? Math.min(32768, Math.max(256, configuredTokens))
+          : 8000;
+        res = await fetch(env("OPENROUTER_URL") || "https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + apiKey,
+            "X-OpenRouter-Title": "Agent BKS97",
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: maxTokens,
+            messages: [{ role: "system", content: buildSystemPrompt(body.options) }, ...body.messages],
+          }),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
+        console.error("OpenRouter error", res.status, detail.slice(0, 500));
+        if (res.status === 429) {
+          await fail("The service is busy right now. Please try again in a minute.");
+          return;
+        }
+        await fail("The page could not be generated. Please try again.");
+        return;
+      }
+
+      const data = await res.json();
+      const choice = data?.choices?.[0];
+      const text = choice?.message?.content;
+      if (!text) {
+        console.error("Empty model response", JSON.stringify(data).slice(0, 500));
+        await fail("The page could not be generated. Please try again.");
+        return;
+      }
+      if (choice.finish_reason === "length") {
+        await fail("The page was too long to finish. Try a shorter description or fewer sections.");
+        return;
+      }
+
+      await jobs.setJSON(id, { status: "done", content: text, t: Date.now() });
+    } catch (e) {
+      console.error("generate-background failed", e);
+      try {
+        await fail("The page could not be generated. Please try again.");
+      } catch {}
+    }
+  };
+
+  if (typeof context?.waitUntil === "function") {
+    context.waitUntil(generate());
+  } else {
+    await generate();
   }
+
+  return new Response(JSON.stringify({ status: "accepted", id }), {
+    status: 202,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
 };

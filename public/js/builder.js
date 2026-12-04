@@ -173,7 +173,14 @@ async function callModel(messages) {
   } catch (e) {
     throw new Error('Could not reach the server. Check your connection and try again.');
   }
-  if (start.status !== 202) throw new Error('Could not start generation. Please try again.');
+  if (start.status !== 202) {
+    let message = 'Could not start generation. Please try again.';
+    try {
+      const body = await start.json();
+      if (body.message) message = body.message;
+    } catch {}
+    throw new Error(message);
+  }
 
   const deadline = Date.now() + CONFIG.POLL_TIMEOUT_MS;
   let failures = 0;
@@ -183,6 +190,11 @@ async function callModel(messages) {
     let job;
     try {
       const res = await fetch(`${CONFIG.STATUS_URL}?id=${id}`, { cache: 'no-store' });
+      if (!res.ok) {
+        failures++;
+        if (failures >= 5) throw new Error('Lost connection to the server. Please try again.');
+        continue;
+      }
       job = await res.json();
       failures = 0;
     } catch (e) {
@@ -203,8 +215,8 @@ function extractHTML(raw) {
     .replace(/^```\s*/, '')
     .replace(/\s*```$/, '')
     .trim();
-  const idx = raw.indexOf('<!DOCTYPE');
-  return idx > 0 ? raw.slice(idx) : raw;
+  const idx = raw.search(/<!doctype html/i);
+  return idx >= 0 ? raw.slice(idx) : raw;
 }
 
 /* ── TIMER ──────────────────────────────────────── */
